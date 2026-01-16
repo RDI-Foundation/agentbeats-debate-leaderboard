@@ -1,110 +1,120 @@
-name: Run Scenario
+name: Run AgentBeats Evaluation
 
 on:
+  workflow_dispatch:
   push:
-    paths:
-      - 'scenario.toml'
+    branches: ["main"]
 
 jobs:
-  run:
+  run-agentbeats:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     permissions:
       contents: write
       packages: read
-
+    
     steps:
-      - name: Checkout
+      - name: Checkout repo
         uses: actions/checkout@v4
-
+      
       - name: Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
-
-      - name: Install dependencies
-        run: pip install tomli
-
-      - name: Generate docker-compose.yml
-        run: python generate_compose.py --scenario scenario.toml
-
+          python-version: "3.11"
+      
+      - name: Install compose generator deps
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install tomli-w requests
+      
+      - name: Generate docker-compose.yml from scenario.toml
+        run: |
+          python generate_compose.py --scenario scenario.toml
+          echo "=== Generated docker-compose.yml ==="
+          cat docker-compose.yml
+          echo ""
+          echo "=== Generated a2a-scenario.toml ==="
+          cat a2a-scenario.toml
+      
       - name: Create output directory
         run: mkdir -p output && chmod 777 output
-
+      
       - name: Export secrets as environment variables
         env:
           SECRETS_JSON: ${{ toJSON(secrets) }}
         run: |
           echo "$SECRETS_JSON" | jq -r 'to_entries|map("\(.key)=\(.value)")|.[]' > .env
-
+      
       - name: Check if GHCR_TOKEN is available
         id: check_ghcr
         env:
-          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if [ -n "$GHCR_TOKEN" ]; then
             echo "has_token=true" >> $GITHUB_OUTPUT
           else
             echo "has_token=false" >> $GITHUB_OUTPUT
           fi
-
+      
       - name: Login to GitHub Container Registry
         if: steps.check_ghcr.outputs.has_token == 'true'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
-          password: ${{ secrets.GHCR_TOKEN }}
-
+          password: ${{ secrets.GITHUB_TOKEN }}
+      
       - name: Run assessment
-        run: docker compose up --exit-code-from agentbeats-client --abort-on-container-exit
-
-      - name: Generate submission metadata
-        id: metadata
+        run: docker compose up --timestamps --no-color --exit-code-from agentbeats-client --abort-on-container-exit
+      
+      - name: Show logs on failure
+        if: failure()
         run: |
-          TIMESTAMP=$(date +%Y%m%d-%H%M%S)
-          USERNAME=${{ github.repository_owner }}
-          UNIQUE_NAME="${USERNAME}-${TIMESTAMP}"
-          echo "unique_name=$UNIQUE_NAME" >> $GITHUB_OUTPUT
-          echo "branch_name=submission-${UNIQUE_NAME}" >> $GITHUB_OUTPUT
-
-      - name: Copy files to submission directory
-        run: |
-          cp scenario.toml submissions/${{ steps.metadata.outputs.unique_name }}.toml
-          cp output/results.json results/${{ steps.metadata.outputs.unique_name }}.json
-
-      - name: Determine target repository
-        id: target
-        env:
-            GH_TOKEN: ${{ github.token }}
-        run: |
-            PARENT_REPO=$(gh api repos/${{ github.repository }} --jq '.parent.full_name // "${{ github.repository }}"')
-            echo "Target repository: $PARENT_REPO"
-            echo "repo=$PARENT_REPO" >> $GITHUB_OUTPUT
-
-      - name: Create submission branch
-        run: |
-          git remote add upstream https://github.com/${{ steps.target.outputs.repo }}.git
-          git fetch upstream
-          git checkout -b ${{ steps.metadata.outputs.branch_name }} upstream/main
-
-      - name: Commit results
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add submissions/${{ steps.metadata.outputs.unique_name }}.toml results/${{ steps.metadata.outputs.unique_name }}.json
-          git commit -m "Submission: ${{ steps.metadata.outputs.unique_name }}
-
-          Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          git push origin ${{ steps.metadata.outputs.branch_name }}
-          echo "::notice title=Submission Branch Created::Your results are ready for submission on branch: ${{ steps.metadata.outputs.branch_name }}"
-
-      - name: Output PR link
-        run: |
-          echo "### Submit your results" >> $GITHUB_STEP_SUMMARY
-          echo "[Click here to open a pull request](https://github.com/${{ steps.target.outputs.repo }}/compare/main...${{ github.repository_owner }}:${{ steps.metadata.outputs.branch_name }}?expand=1)" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "⚠️ When creating the PR, UNCHECK 'Allow edits and access to secrets by maintainers' to protect your secrets." >> $GITHUB_STEP_SUMMARY
-
+          echo "=== green-agent logs ==="
+          docker compose logs green-agent
+          echo ""
+          echo "=== lawlawlaw logs ==="
+          docker compose logs lawlawlaw
+          echo ""
+          echo "=== agentbeats-client logs ==="
+          docker compose logs agentbeats-client
+      
       - name: Cleanup
         if: always()
         run: docker compose down -v || true
+      
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: agentbeats-results
+          path: output/
+```
+
+---
+
+## 关键改动
+
+1. **删除了分步启动** - 不再先启动 agents 再启动 client
+2. **直接运行 `docker compose up`** - 让 Docker Compose 自己管理依赖和启动顺序
+3. **添加了 `.env` 文件生成** - 从 secrets 导出环境变量
+4. **简化了整个流程** - 和官方示例保持一致
+
+---
+
+## 为什么这样能解决问题
+
+你之前的方式：
+```
+1. 启动 green-agent 和 lawlawlaw (detached)
+2. 等健康检查通过
+3. 再运行 docker compose up (会重新创建容器？)
+```
+
+可能导致网络状态混乱或容器被重新创建。
+
+新方式：
+```
+1. 直接 docker compose up 所有服务
+2. Docker Compose 自己处理 depends_on 和健康检查
+3. 一次性启动，状态清晰
